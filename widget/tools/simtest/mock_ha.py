@@ -9,7 +9,10 @@ Endpoints (HA-compatible):
   POST /api/services/<domain>/<service>   -> applies the action, returns [] (the date/time services below
                                              return the changed state, as Home Assistant does)
   POST /api/states/<entity_id>            -> upsert (battery report)
-  POST /auth/token                        -> OAuth token response (any code/refresh token accepted)
+  GET  /auth/authorize?redirect_uri=...   -> 302 to redirect_uri?code=TESTCODE: the login page, approved at once
+                                             (what the simulator's OAuth window follows to the widget's callback)
+  POST /auth/token                        -> OAuth token response (any code/refresh token accepted); the access
+                                             token is --token, valid for 1800 s unless /_test/token says otherwise
 Control endpoints (no auth):
   GET  /_test/log      -> JSON list of every request seen (ts, method, path, body, auth)
   POST /_test/reset    -> reset state to the fixture and clear the log
@@ -17,6 +20,7 @@ Control endpoints (no auth):
                           with "path": "group.lamps" only requests whose path contains that (the others pass)
   GET  /_test/state    -> all entity states
   POST /_test/set      -> body {"entity_id": ..., "state": ...}: force a state (e.g. to simulate an external change)
+  POST /_test/token    -> body {"expires_in": 30}: the "expires_in" of the next token responses (/_test/reset: 1800)
   POST /_test/delay    -> body {"seconds": 3}: every /api/ request is answered that much later (0 clears it;
                           /_test/reset clears it too) - keeps a loader on screen; with "path": "switch.tv"
                           only requests whose path contains that
@@ -46,7 +50,7 @@ Date and time services, validated the way Home Assistant validates them (400 on 
   Missing or unknown keys -> 400 (HA's entity service schemas allow no extra keys).  An entity id of
   another domain is ignored with 200 and nothing changed, as HA does.
 """
-import argparse, json, threading, time, sys, copy, os, re
+import argparse, json, threading, time, sys, copy, os, re, urllib.parse
 import datetime as _dt
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -202,6 +206,7 @@ class Store:
         with self.lock:
             self.generation += 1
             self.states = copy.deepcopy(FIXTURE); self.log = []; self.fail = None; self.delay = 0.0; self.delay_path = ""
+            self.token_expires = 1800
     def record(self, entry):
         with self.lock: self.log.append(entry)
     def get(self, eid):
@@ -332,8 +337,21 @@ class Handler(BaseHTTPRequestHandler):
         if self.delay: time.sleep(self.delay)
         if self.store.delay and self.path.startswith("/api/") and self.store.delay_path in self.path:
             time.sleep(self.store.delay)
+        if self.path.startswith("/auth/authorize") and self.command == "GET":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            target = (q.get("redirect_uri") or [""])[0]
+            if not target:
+                return self._send(400, {"message": "no redirect_uri"})
+            if "state" in q:
+                target += ("&" if "?" in target else "?") + "state=" + urllib.parse.quote(q["state"][0])
+            target += ("&" if "?" in target else "?") + "code=TESTCODE"
+            self._entry["status"] = 302
+            self.send_response(302); self.send_header("Location", target)
+            self.send_header("Content-Length", "0"); self.end_headers()
+            return
         if self.path == "/auth/token" and self.command == "POST":
-            return self._send(200, {"access_token": self.token, "token_type": "Bearer", "refresh_token": "REFRESH", "expires_in": 1800})
+            return self._send(200, {"access_token": self.token, "token_type": "Bearer", "refresh_token": "REFRESH",
+                                    "expires_in": self.store.token_expires})
         with self.store.lock:
             f = self.store.fail
             if f and f["count"] > 0 and self.path.startswith("/api/") and f["path"] in self.path:
@@ -372,6 +390,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.store.delay = max(0.0, float((body or {}).get("seconds", 0)))
                 self.store.delay_path = str((body or {}).get("path") or "")
             return self._send(200, {"ok": True, "delay": self.store.delay})
+        if self.path == "/_test/token":
+            with self.store.lock: self.store.token_expires = int((body or {}).get("expires_in", 1800))
+            return self._send(200, {"ok": True, "expires_in": self.store.token_expires})
         if self.path == "/_test/set":
             self.store.set(body["entity_id"], body["state"], body.get("attributes")); return self._send(200, {"ok": True})
         return self._send(404, {"message": "unknown control endpoint"})

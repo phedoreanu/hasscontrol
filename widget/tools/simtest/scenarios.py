@@ -18,7 +18,10 @@ the only way to reach the PIN digit wheel):
     venusq2      full memory, rectangular, touch, no up/down, NO Wi-Fi      -> keypad without ring
     edge1040     full memory, Edge family (:directwifi)                     -> direct Wi-Fi, no prompt
     fr255        full memory, round, NO touch                               -> PIN digit wheel
-    instincte45mm 128 kB (full memory, the smallest), sub-screen, release builds -> nested groups only
+    instincte45mm 128 kB (full memory, the smallest), sub-screen, release builds -> nested groups; no
+                 background refresh there
+    fenix5x      full memory, no glance (the loop page is the widget), CIQ 3.1.6 -> the background
+                 refresh's hand-over through Background.exit() (no Storage writes in the background)
     instinct2x   64 KB (:lowmem), semi-octagon, sub-screen, CIQ 3.4.3       -> timer fix only
     vivoactive3  64 KB (:lowmem), round, touch, single button, CIQ 3.1.6    -> oldest Connect IQ
 """
@@ -3861,3 +3864,443 @@ def i2_nested_upgrade_310(sim, rep):
     relaunch(sim, m, variant="base")
     check_refresh(rep, m, t, UPGRADE_REST_LOW, "the next launch refreshes the four that are left")
     check_no_crash(rep, sim, crash_mark)
+
+
+# ============================================================================ background refresh
+# With the setting "backgroundRefresh" on (minutes, variant bg: 5), the widget registers a temporal event,
+# and the system runs BgRefreshDelegate (BackgroundRefresh.mc) at that interval in a process of its own,
+# also while the widget is closed.  It fetches the state of every stored entity that has one (not scenes,
+# scripts, buttons) and stores them; the next launch applies them before the first screen and refreshes
+# all the same, as a change since the run would stay hidden otherwise - while they are fresh and
+# complete quietly, without the "Waiting for connection" loader.  Sim.background_event() runs the delegate as the watch
+# would.  The sensor goes first in the group, so that the card the widget opens on is the one whose value
+# changes behind its back.  The bg variants talk to the TLS mock: the background refresh is https-only.
+#
+# The simulator runs a background event only for an app it has loaded.  After Back at the root or File >
+# Kill App it has none, and it aborts (SIGABRT, with a core dump) when one is triggered then.  "Closed" is
+# therefore the build pushed again on its storage, its glance on screen and the widget not opened - as on
+# the watch, where the glance list shows it while the widget is closed.
+BG_ORDER = ["sensor.temperature"] + [e for e in ENTITIES if e != "sensor.temperature"]
+BG_FETCHED = [e for e in BG_ORDER if not e.split(".")[0] in ("scene", "script", "button", "input_button")]
+
+
+def bg_first_launch(sim, rep, m, variant="bg"):
+    """Import the group (sensor first) and store it; returns the crash mark."""
+    crash_mark = sim.crash_mark()
+    m.reset()
+    m.set("group.garmin", "on", {"entity_id": BG_ORDER})
+    since = time.time()
+    sim.push(f"{VARIANTS}/{variant}-{sim.device}.prg")
+    rep.check(sim.launch(), "the widget opened")
+    wait_quiet(m, since, quiet=4)
+    time.sleep(3)                       # the list is stored a moment after the last response
+    rep.check("group.garmin" in state_gets(m, since), "the first launch imported the group")
+    return crash_mark
+
+
+def bg_run(sim, rep, m, what):
+    """Run the background event; returns the entity ids it fetched."""
+    since = time.time()
+    sim.background_event()
+    wait_quiet(m, since, quiet=4, idle=20)
+    gets = state_gets(m, since)
+    rep.check(sorted(gets) == sorted(BG_FETCHED), what,
+              f"{len(gets)} requests: {gets}")
+    rep.check(not services_called(m, since), "the background run sent no service call",
+              str(services_called(m, since)))
+    return gets
+
+
+def bg_close(sim, variant="bg"):
+    """Close the widget: push the build again on its storage, which leaves its glance on screen."""
+    sim.push(f"{VARIANTS}/{variant}-{sim.device}.prg", fresh_settings=False, fresh_storage=False)
+    time.sleep(2)
+
+
+def bg_relaunch(sim, m):
+    """Open the widget again from its glance; returns (launched, what it asked the mock for in its first
+    10 s, seconds from the launch to the end of its startup requests)."""
+    since = time.time()
+    launched = sim.launch()
+    wait_quiet(m, since, quiet=4, idle=10)
+    reqs = m.requests(since)
+    span = (reqs[-1]["ts"] - since) if reqs else None
+    return launched, state_gets(m, since), span
+
+
+@scenario("fenix7x", "f7_bg_launch_fresh", "background refresh")
+def f7_bg_launch_fresh(sim, rep):
+    """A value changed while the widget was closed: the background run fetches it, and the next launch
+    opens on it at once, with no loader.  Its refresh still goes out, and a change made after the run
+    shows up once that is in (the sensor's response is held back 4 s to see both)."""
+    m = sim.mock_https
+    crash_mark = bg_first_launch(sim, rep, m)
+    bg_close(sim)
+    m.set("sensor.temperature", "18.5", {"friendly_name": "Temperature", "unit_of_measurement": "°C",
+                                         "device_class": "temperature"})
+    bg_run(sim, rep, m, "the background run fetched every stored entity with a state, each once")
+    m.set("sensor.temperature", "19.0", {"friendly_name": "Temperature", "unit_of_measurement": "°C",
+                                         "device_class": "temperature"})
+    m.delay(4, path="sensor.temperature")
+    since = time.time()
+    rep.check(sim.launch(), "the widget opened again")
+    rep.check(sim.wait_log(r"Background states applied: %d" % len(BG_FETCHED), timeout=3) is not None,
+              f"the app log reports {len(BG_FETCHED)} background states applied")
+    ok, txt = wait_card(sim, ["18.5"], timeout=3)
+    rep.check(ok, "the first card shows the value of the background run at once", repr(txt))
+    rep.check(re.search(r"wa\w*it|con+e\w*ion|refreshing", txt or "", re.I) is None, "no loader in front of it",
+              repr(txt))
+    snap(sim, rep, "launched-on-background-states")
+    rep.check(m.wait_request(r"sensor\.temperature", timeout=5, since=since) is not None,
+              "the startup refresh went out all the same")
+    ok, txt = wait_card(sim, ["19.0"], timeout=10)
+    rep.check(ok, "the change made after the run shows up once its response is in", repr(txt))
+    m.delay(0)
+    wait_quiet(m, since, quiet=4)
+    gets = state_gets(m, since)
+    rep.check(sorted(gets) == sorted(BG_ORDER), "the refresh asked for every entity once", f"{len(gets)}: {gets}")
+    check_no_crash(rep, sim, crash_mark)
+
+
+@scenario("fenix7x", "f7_bg_toggle_kept", "background refresh")
+def f7_bg_toggle_kept(sim, rep):
+    """A toggle after a launch on background states is not undone at the next launch: the stored records
+    hold it, and the background data then keeps only its time (Hass._storeBackgroundStates())."""
+    m = sim.mock_https
+    crash_mark = bg_first_launch(sim, rep, m)
+    bg_close(sim)
+    bg_run(sim, rep, m, "the background run fetched the stored entities")
+    launched, gets, _ = bg_relaunch(sim, m)
+    rep.check(launched, "the widget opened on the background states")
+    since = time.time()
+    rep.check(goto_name(sim, "Kitchen"), "Kitchen selected")
+    sim.select()
+    rep.check(m.wait_request(r"/api/services/light/turn_off", timeout=10, since=since) is not None,
+              "the light was switched off")
+    time.sleep(3)                       # stored after the service call
+    bg_close(sim)
+    launched, gets, _ = bg_relaunch(sim, m)
+    rep.check(launched, "the widget opened again")
+    rep.check(sim.wait_log(r"Background states applied: 0", timeout=3) is not None,
+              "nothing of the background data is applied again over the toggle")
+    snap(sim, rep, "after-toggle-relaunch")
+    check_no_crash(rep, sim, crash_mark)
+
+
+@scenario("fenix7x", "f7_bg_incomplete", "background refresh")
+def f7_bg_incomplete(sim, rep):
+    """A background run that could not fetch every entity applies what it got, but the launch still
+    refreshes: the states it missed may be old."""
+    m = sim.mock_https
+    crash_mark = bg_first_launch(sim, rep, m)
+    bg_close(sim)
+    m.set("sensor.temperature", "17.0", {"friendly_name": "Temperature", "unit_of_measurement": "°C",
+                                         "device_class": "temperature"})
+    m.fail(500, count=1, path="/api/states/switch.tv")
+    since = time.time()
+    sim.background_event()
+    wait_quiet(m, since, quiet=4)
+    launched, gets, _ = bg_relaunch(sim, m)
+    rep.check(launched, "the widget opened again")
+    rep.check(sorted(gets) == sorted(BG_ORDER), "the launch refreshed every entity, each once",
+              f"{len(gets)}: {gets}")
+    ok, txt = wait_card(sim, ["17.0"], timeout=5)
+    rep.check(ok, "the card shows the current value", repr(txt))
+    check_no_crash(rep, sim, crash_mark)
+
+
+@scenario("fenix7x", "f7_bg_refresh_on_show", "background refresh")
+def f7_bg_refresh_on_show(sim, rep):
+    """"Refresh on show" with fresh background data: the launch's refresh and the view's onShow() make
+    one quiet refresh together, every entity once."""
+    m = sim.mock_https
+    crash_mark = bg_first_launch(sim, rep, m, variant="bgrefresh")
+    bg_close(sim, variant="bgrefresh")
+    bg_run(sim, rep, m, "the background run fetched the stored entities")
+    launched, gets, _ = bg_relaunch(sim, m)
+    rep.check(launched, "the widget opened again")
+    rep.check(sorted(gets) == sorted(BG_ORDER), "one refresh went out, every entity once",
+              f"{len(gets)}: {gets}")
+    check_no_crash(rep, sim, crash_mark)
+
+
+@scenario("fenix7x", "f7_bg_fresh_no_phone", "background refresh")
+def f7_bg_fresh_no_phone(sim, rep):
+    """Fresh background data and no phone at launch: the widget opens on the run's states with no
+    "Waiting for connection" loader, stays open, and refreshes quietly once the phone is back."""
+    m = sim.mock_https
+    crash_mark = bg_first_launch(sim, rep, m)
+    bg_close(sim)
+    m.set("sensor.temperature", "18.5", {"friendly_name": "Temperature", "unit_of_measurement": "°C",
+                                         "device_class": "temperature"})
+    bg_run(sim, rep, m, "the background run fetched the stored entities")
+    m.set("sensor.temperature", "19.0", {"friendly_name": "Temperature", "unit_of_measurement": "°C",
+                                         "device_class": "temperature"})
+    sim.set_ble("Not Connected")
+    try:
+        since = time.time()
+        rep.check(sim.launch(), "the widget opened without the phone")
+        time.sleep(3)
+        ok, txt = wait_card(sim, ["18.5"], timeout=5)
+        rep.check(ok, "it shows the value of the background run", repr(txt))
+        rep.check(re.search(r"wa\w*it|con+e\w*ion", txt or "", re.I) is None,
+                  "no 'Waiting for connection' loader", repr(txt))
+        snap(sim, rep, "no-phone")
+        time.sleep(7)
+        rep.check(sim.running(), "the widget is still open after 10 s (no 'Phone not connected' exit)")
+        rep.check(not m.requests(since), "nothing was sent without the phone")
+    finally:
+        sim.set_ble("Connected")
+    got = m.wait_request(r"sensor\.temperature", timeout=30, since=since)
+    rep.check(got is not None, "once the phone is back the refresh goes out")
+    ok, txt = wait_card(sim, ["19.0"], timeout=10)
+    rep.check(ok, "and the card shows the current value", repr(txt))
+    check_no_crash(rep, sim, crash_mark)
+
+
+@scenario("fenix7x", "f7_bg_while_open", "background refresh")
+def f7_bg_while_open(sim, rep):
+    """A background run while the widget is open updates the card on screen (onBackgroundData())."""
+    m = sim.mock_https
+    crash_mark = bg_first_launch(sim, rep, m)
+    ok, txt = wait_card(sim, ["21.5"], timeout=5)
+    rep.check(ok, "the card shows the first value", repr(txt))
+    m.set("sensor.temperature", "25.0", {"friendly_name": "Temperature", "unit_of_measurement": "°C",
+                                         "device_class": "temperature"})
+    bg_run(sim, rep, m, "the background run fetched the stored entities")
+    ok, txt = wait_card(sim, ["25.0"], timeout=8)
+    rep.check(ok, "the card shows the value of the background run, without a touch", repr(txt))
+    rep.check(sim.wait_log(r"Background data handed over", timeout=1) is None,
+              "the run stored its data itself (Connect IQ 3.2 and later): nothing was handed over")
+    check_no_crash(rep, sim, crash_mark)
+
+
+@scenario("fenix7x", "f7_bg_off", "background refresh")
+def f7_bg_off(sim, rep):
+    """With the setting off (the default) the launch refreshes as before."""
+    m = sim.mock_http   # base: plain http
+    crash_mark = bg_first_launch(sim, rep, m, variant="base")
+    bg_close(sim, variant="base")
+    launched, gets, _ = bg_relaunch(sim, m)
+    rep.check(launched and sorted(gets) == sorted(BG_ORDER), "the launch refreshed every entity",
+              f"{len(gets)}: {gets}")
+    check_no_crash(rep, sim, crash_mark)
+
+
+def bg_not_built(sim, rep):
+    """A build without the background refresh, with the setting on: every launch refreshes as before.
+    (No background event here: such a build has no service delegate, and the simulator aborts on a
+    background event it has nothing to run for, as it does after File > Kill App.)"""
+    m = sim.mock_https
+    crash_mark = sim.crash_mark()
+    m.reset()
+    since = time.time()
+    sim.push(f"{VARIANTS}/bg-{sim.device}.prg")
+    rep.check(sim.launch(), "the widget opened")
+    wait_quiet(m, since, quiet=4)
+    time.sleep(3)
+    bg_close(sim)
+    launched, gets, _ = bg_relaunch(sim, m)
+    rep.check(launched, "the widget opened again")
+    rep.check(len(gets) > 0 and "group.garmin" not in gets, "the launch refreshed the stored list as before",
+              f"{len(gets)}: {gets}")
+    check_no_crash(rep, sim, crash_mark)
+
+
+# Before Connect IQ 3.2 a background process cannot write to Application.Storage (ObjectStoreAccessException):
+# the run hands its data to the widget through Background.exit(), and HassControlApp.onBackgroundData() stores
+# it.  The fenix 5X (3.1.6) is the device for it: a full-memory watch of that age with the background
+# refresh built in, and with the smallest background budget of them (32 kB).  Its widget loop has no
+# glance: the loop page is the widget itself, so the app is always loaded there, and "closed" (bg_close())
+# starts it again at once.  The run therefore always meets a running widget.  The other way the data
+# comes - queued for the next start of an app that was not running - needs the app closed, which the
+# simulator cannot run a background event for (see above).
+def bg_handover(sim, rep, m, values):
+    """Run the background event on a widget that is running; checks that its data came through
+    onBackgroundData() (values: how many it should hold) and returns the ids the run fetched."""
+    since = time.time()
+    sim.background_event()
+    wait_quiet(m, since, quiet=4, idle=20)
+    gets = state_gets(m, since)
+    rep.check(sim.wait_log(r"Background data handed over: %d values" % values, timeout=5) is not None,
+              f"the run handed its data over through Background.exit() ({values} values)")
+    rep.check(not services_called(m, since), "the background run sent no service call",
+              str(services_called(m, since)))
+    return gets
+
+
+def f5x_restart(sim, m):
+    """Push the build again on its storage: on the fenix 5X this starts the widget again at once, on its
+    loop page (HassControlApp.getInitialView() without glance mode); Start opens the cards.  Returns what
+    it asked the mock for."""
+    since = time.time()
+    bg_close(sim)
+    sim.launch()
+    wait_quiet(m, since, quiet=4, idle=10)
+    sim.select()
+    return state_gets(m, since)
+
+
+@scenario("fenix5x", "f5x_bg_handover", "background refresh")
+def f5x_bg_handover(sim, rep):
+    """Connect IQ 3.1: the run's data reaches the widget through Background.exit() and onBackgroundData(),
+    which stores it and updates the card on screen.  The next start goes without its refresh."""
+    m = sim.mock_https
+    crash_mark = bg_first_launch(sim, rep, m)
+    sim.select()                        # Start on the loop page opens the cards (no glance mode)
+    ok, txt = wait_card(sim, ["21.5"], timeout=5)
+    rep.check(ok, "the card shows the first value", repr(txt))
+    m.set("sensor.temperature", "19.5", {"friendly_name": "Temperature", "unit_of_measurement": "°C",
+                                         "device_class": "temperature"})
+    gets = bg_handover(sim, rep, m, 2 + 3 * len(BG_FETCHED))
+    rep.check(sorted(gets) == sorted(BG_FETCHED), "the background run fetched every stored entity with a state",
+              f"{len(gets)} requests: {gets}")
+    ok, txt = wait_card(sim, ["19.5"], timeout=8)
+    rep.check(ok, "the card shows the value of the background run, without a touch", repr(txt))
+    time.sleep(2)                       # the records are written a moment later (:bgStore)
+    m.set("sensor.temperature", "20.0", {"friendly_name": "Temperature", "unit_of_measurement": "°C",
+                                         "device_class": "temperature"})
+    m.delay(12, path="sensor.temperature")    # the push starts the widget: its refresh starts at once
+    since = time.time()
+    bg_close(sim)
+    sim.launch()
+    sim.select()
+    ok, txt = wait_card(sim, ["19.5"], timeout=4)
+    rep.check(ok, "the next start opens on the handed-over value: it was stored", repr(txt))
+    ok, txt = wait_card(sim, ["20.0"], timeout=20)
+    rep.check(ok, "and its refresh brings the current one", repr(txt))
+    m.delay(0)
+    check_no_crash(rep, sim, crash_mark)
+
+
+@scenario("fenix5x", "f5x_bg_handover_trimmed", "background refresh")
+def f5x_bg_handover_trimmed(sim, rep):
+    """Background.exit() takes about 2 kB on the fenix 5X: of the most a run fetches (40 entities,
+    BgRefreshDelegate.MAX_ENTITIES), with long ids, about 22 fit.  The run drops entities from the end
+    until the rest fits (BgRefreshDelegate._exit()) and counts as incomplete: the widget applies what
+    came - the first card is current at once - and the next start refreshes as before."""
+    m = sim.mock_https
+    crash_mark = sim.crash_mark()
+    m.reset()
+    ids = [f"sensor.living_room_multisensor_temperature_{i:02d}" for i in range(1, 41)]
+    for i, e in enumerate(ids):
+        m.set(e, f"{20 + i / 10:.1f}", {"friendly_name": f"Room {i + 1}", "unit_of_measurement": "°C",
+                                        "device_class": "temperature"})
+    m.set("group.garmin", "on", {"entity_id": ids})
+    since = time.time()
+    sim.push(f"{VARIANTS}/bg-{sim.device}.prg")
+    rep.check(sim.launch(), "the widget opened")
+    wait_quiet(m, since, quiet=4)
+    time.sleep(3)
+    rep.check("group.garmin" in state_gets(m, since), "the first launch imported the group of 40")
+    sim.select()
+    m.set(ids[0], "30.0", {"friendly_name": "Room 1", "unit_of_measurement": "°C", "device_class": "temperature"})
+    since = time.time()
+    sim.background_event()
+    wait_quiet(m, since, quiet=4, idle=20)
+    gets = state_gets(m, since)
+    rep.check(sorted(gets) == sorted(ids), "the background run fetched all 40, each once", f"{len(gets)}")
+    got = sim.wait_log(r"Background data handed over: (\d+) values", timeout=5)
+    values = int(got.group(1)) if got else 0
+    fit = (values - 2) // 3
+    rep.check(got is not None and 10 <= fit < 40 and (values - 2) % 3 == 0,
+              "the run handed over the entities that fit, not all 40", f"{values} values: {fit} entities")
+    rep.check(sim.wait_log(r"Background states applied: %d" % fit, timeout=3) is not None,
+              f"the widget applied those {fit}")
+    ok, txt = wait_card(sim, ["30.0"], timeout=8)
+    rep.check(ok, "the first card shows the value of the background run", repr(txt))
+    time.sleep(2)
+    gets = f5x_restart(sim, m)
+    rep.check(sorted(gets) == sorted(ids), "the next start refreshed all 40",
+              f"{len(gets)}")
+    check_no_crash(rep, sim, crash_mark)
+
+
+# An OAuth login instead of the long-lived token (variant bgoauth).  The background run uses the access
+# token the widget stored, only while it is valid for another minute, and never refreshes it: a refresh
+# there would store new tokens next to the widget's own login (BgRefreshDelegate._prepareRequest()).
+# The login itself goes through the simulator's OAuth window, which loads the mock's /auth/authorize;
+# that sends it on to the widget's callback URL with a code at once, as an approved login would.
+def bg_oauth_login(sim, rep, m, expires_in):
+    """Log in from the menu (its only entry while logged out) with tokens valid for `expires_in` s,
+    and let the widget import the group.  Returns the crash mark."""
+    crash_mark = sim.crash_mark()
+    m.reset()
+    m.set("group.garmin", "on", {"entity_id": BG_ORDER})
+    m.token_expires(expires_in)
+    sim.push(f"{VARIANTS}/bgoauth-{sim.device}.prg")
+    rep.check(sim.launch(), "the widget opened")
+    time.sleep(2)
+    since = time.time()
+    sim.key("menu", hold_ms=1300)
+    time.sleep(1.2)
+    sim.key("enter")
+    got = m.wait_request(r"^/auth/token", timeout=40, since=since, method="POST")
+    if got is None:
+        sim.root_shot().save(os.path.join(sim.log_dir, "oauth-window.png"))
+    rep.check(got is not None, "the OAuth login went through (code for tokens)")
+    time.sleep(2)
+    since = time.time()
+    bg_close(sim, variant="bgoauth")        # the login stays in storage; the next launch imports
+    sim.launch()
+    wait_quiet(m, since, quiet=4, idle=20)
+    time.sleep(3)
+    rep.check("group.garmin" in state_gets(m, since), "the next launch imported the group")
+    return crash_mark
+
+
+@scenario("fenix7x", "f7_bg_oauth", "background refresh")
+def f7_bg_oauth(sim, rep):
+    """With a valid OAuth access token the background run fetches the states with it, and does not touch
+    the token."""
+    m = sim.mock_https
+    crash_mark = bg_oauth_login(sim, rep, m, 1800)
+    bg_close(sim, variant="bgoauth")
+    since = time.time()
+    bg_run(sim, rep, m, "the background run fetched every stored entity with a state")
+    reqs = [r for r in m.requests(since) if r["path"].startswith("/api/states/")]
+    rep.check(reqs and all(r["auth"] for r in reqs), "with the access token of the login",
+              str([r["headers"].get("Authorization", "")[:12] for r in reqs][:3]))
+    rep.check(m.wait_request(r"^/auth/token", timeout=1, since=since) is None,
+              "the background run did not refresh the token")
+    since = time.time()
+    launched, gets, _ = bg_relaunch(sim, m)
+    rep.check(launched and sorted(gets) == sorted(BG_ORDER), "the next launch refreshed as usual",
+              f"{len(gets)}: {gets}")
+    rep.check(m.wait_request(r"^/auth/token", timeout=1, since=since) is None,
+              "with the same access token: still valid, no refresh of it")
+    check_no_crash(rep, sim, crash_mark)
+
+
+@scenario("fenix7x", "f7_bg_oauth_expired", "background refresh")
+def f7_bg_oauth_expired(sim, rep):
+    """An access token that expires within the minute: the background run sends nothing at all - no
+    state request, no token refresh - and the next launch refreshes the token and the list as before."""
+    m = sim.mock_https
+    crash_mark = bg_oauth_login(sim, rep, m, 30)
+    bg_close(sim, variant="bgoauth")
+    since = time.time()
+    sim.background_event()
+    time.sleep(10)
+    rep.check(not m.requests(since), "the background run sent nothing: no state request, no token refresh",
+              str([r["path"] for r in m.requests(since)]))
+    since = time.time()
+    launched, gets, _ = bg_relaunch(sim, m)
+    rep.check(launched, "the widget opened again")
+    rep.check(m.wait_request(r"^/auth/token", timeout=1, since=since) is not None,
+              "the launch refreshed the token itself")
+    rep.check(sorted(gets) == sorted(BG_ORDER), "and refreshed every entity", f"{len(gets)}: {gets}")
+    check_no_crash(rep, sim, crash_mark)
+
+
+@scenario("instincte45mm", "ie_bg_not_built", "background refresh")
+def ie_bg_not_built(sim, rep):
+    """The 128 kB devices are left out of the background refresh (monkey.jungle: it would cost them
+    about 8 stored entities). Release build."""
+    bg_not_built(sim, rep)
+
+
+@scenario("instinct2x", "i2_bg_not_built", "background refresh")
+def i2_bg_not_built(sim, rep):
+    """The 64 KB build has no background refresh either."""
+    bg_not_built(sim, rep)

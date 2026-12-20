@@ -1,16 +1,28 @@
 using Toybox.Application as App;
 using Toybox.Communications as Comm;
+using Toybox.Lang;
 using Toybox.WatchUi as Ui;
 using Toybox.System;
 using Hass;
 using Utils;
 
 
+// :background: the background refresh (BackgroundRefresh.mc) runs in a
+// process of its own, which loads this class and nothing else that is not
+// annotated :background. Nothing of the widget may run from initialize(),
+// onStart() or onStop() - they run there too.
+(:background)
 class HassControlApp extends App.AppBase {
   static const SCENES_VIEW = "scenes";
   static const ENTITIES_VIEW = "entities";
   static const ENTITIES_SCENES_VIEW = "entities_scenes";
   static const STORAGE_KEY_START_VIEW = "start_view";
+
+  // Where the background refresh leaves the states it fetched (see
+  // BgRefreshDelegate). Here, not in Hass: this class is the one loaded in
+  // the background, the widget and the glance alike.
+  (:fullmem :bgrefresh)
+  static const BG_DATA_KEY = "Hass/bg/v1";
 
   var viewController;
   var menu;
@@ -51,7 +63,7 @@ class HassControlApp extends App.AppBase {
   function onSettingsChanged() {
     Hass.loadScenesFromSettings();
     Hass.client.onSettingsChanged();
-    onLockSettingsChanged();
+    onFullmemSettingsChanged();
 
     // Restart inactivity timer with new setting value
     resetInactivityTimer();
@@ -59,15 +71,62 @@ class HassControlApp extends App.AppBase {
     Ui.requestUpdate();
   }
 
-  // A different lock PIN ends a PIN lockout (LockConfirm.onSettingsChanged()).
-  // :fullmem only, like the lock confirmation itself.
-  (:fullmem)
-  hidden function onLockSettingsChanged() {
+  // A different lock PIN ends a PIN lockout (LockConfirm.onSettingsChanged()),
+  // and a different background refresh interval registers anew.
+  // :fullmem only, like both features.
+  (:fullmem :bgrefresh)
+  hidden function onFullmemSettingsChanged() {
+    LockConfirm.onSettingsChanged();
+    Hass.syncBackgroundEvent();
+  }
+
+  // The devices without the background refresh (see monkey.jungle). Here and
+  // in startStartupWork() a copy without it, rather than a call to a stub:
+  // on the 128 KB devices the bytes of such calls cost the last stored
+  // entity (capacity.py instincte45mm 71).
+  (:fullmem :nobgrefresh)
+  hidden function onFullmemSettingsChanged() {
     LockConfirm.onSettingsChanged();
   }
 
   (:lowmem)
-  hidden function onLockSettingsChanged() {
+  hidden function onFullmemSettingsChanged() {
+  }
+
+  (:fullmem :bgrefresh)
+  function getServiceDelegate() {
+    return [new BgRefreshDelegate()];
+  }
+
+  // The data of a background run (see BgRefreshDelegate._finish()): true
+  // when the run stored it itself, the Array itself where the device cannot
+  // store from the background (before Connect IQ 3.2).
+  //
+  // The system also calls this in the glance's process, and at launch
+  // before getInitialView(): Hass is not there or not loaded yet. Only the
+  // widget, once its list is loaded, applies the data - the launch applies
+  // what is stored anyway (Hass._loadStep()). A process a Wi-Fi/LTE sync
+  // started has a viewController too (WifiLte.prepare()), but no view to
+  // update.
+  (:fullmem :bgrefresh)
+  function onBackgroundData(data) {
+    if (data instanceof Lang.Array) {
+      try {
+        App.Storage.setValue(HassControlApp.BG_DATA_KEY, data);
+      } catch (e) {
+        return;
+      }
+
+      // For the simulator tests of the hand-over (tools/simtest, f5x_bg_*).
+      // Not in the glance's process: Utils is not loaded there.
+      if (viewController != null) {
+        Utils.debugLog("Background data handed over: ", data, " values");
+      }
+    }
+
+    if (viewController != null && Hass.onBackgroundData() && !WifiLte._headless) {
+      Ui.requestUpdate();
+    }
   }
 
   function logout() {
@@ -280,13 +339,44 @@ class HassControlApp extends App.AppBase {
   //
   // First of all, this is also the sweep at launch for a Wi-Fi/LTE command
   // left over from a sync that never ran (WifiLte.dropStaleCommand()).
-  (:fullmem)
+  (:fullmem :bgrefresh)
   hidden function startStartupWork(showLoader) {
     if (WifiLte.dropStaleCommand()) {
       // A command stored seconds ago: most likely this launch is the
       // sync-mode relaunch startSync2() may do (see WifiLte.mc). Wi-Fi reads
       // as connected in a sync, so the startup requests would go out right
       // away, next to the sync's own and in a process that ends with it.
+      return;
+    }
+
+    var batteryId = Utils.getProperty("report_battery_id", "");
+
+    if (!isLoggedIn() && (batteryId == null || batteryId.length() == 0)) {
+      // Nothing to send, nothing to wait for.
+      return;
+    }
+
+    if (WifiLte.hasDirectConnection()) {
+      runStartupWork();
+      return;
+    }
+
+    // The background refresh's states are fresh (see
+    // Hass.isBackgroundFresh()): they are on screen already, so the refresh
+    // runs quietly behind them - no "Waiting for connection" loader, and
+    // while the wait is pending no "Phone not connected" closes the app
+    // (see ConnectionWait). The states change as its responses come in.
+    var fresh = Hass.isBackgroundFresh() && !Hass.needsImport();
+
+    _connectionWait = new ConnectionWait(showLoader && !fresh);
+    _connectionWait.start();
+  }
+
+  // As above, without the background refresh.
+  (:fullmem :nobgrefresh)
+  hidden function startStartupWork(showLoader) {
+    if (WifiLte.dropStaleCommand()) {
+      // See the version above.
       return;
     }
 
